@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Interactive Gesture Gallery</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+        }
+        canvas {
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+            z-index: 10;
+        }
+        #webcam-video {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            z-index: 1;
+            transform: scaleX(-1); /* Mirror the video */
+        }
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-family: monospace;
+            z-index: 20;
+        }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+    <div id="loading">Initializing Neural Models and WebGL...</div>
+    <video id="webcam-video" autoplay playsinline></video>
+    <canvas id="webgl-canvas"></canvas>
+
+    <audio id="hover-sound" src="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA" preload="auto"></audio>
+    <audio id="click-sound" src="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA" preload="auto"></audio>
+
+    <script type="module">
+        import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+        import { EffectComposer } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js';
+
+        // --- Configuration & State ---
+        const config = {
+            particleCount: 10000,
+            galleryRadius: 15,
+            imageCount: 8,
+            pinchThreshold: 0.05
+        };
+
+        const state = {
+            leftPinchActive: false,
+            leftPinchDistance: 1.0,
+            rightHandX: 0.5,
+            rightPinchActive: false,
+            targetRotationSpeed: 0.002,
+            currentRotationSpeed: 0.002,
+            explosionFactor: 0.0,
+            targetExplosion: 0.0,
+            bloomStrength: 0.5,
+            targetBloom: 0.5,
+            selectedMesh: null
+        };
+
+        // --- Core Audio ---
+        const hoverSound = document.getElementById('hover-sound');
+        const clickSound = document.getElementById('click-sound');
+
+        // --- Three.js Setup ---
+        const canvas = document.getElementById('webgl-canvas');
+        const scene = new THREE.Scene();
+        
+        // Use a transparent background to show the webcam video element underneath
+        const renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 20;
+
+        // Post-processing for Bloom
+        const composer = new EffectComposer(renderer);
+        const renderPass = new RenderPass(scene, camera);
+        composer.addPass(renderPass);
+        const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+        composer.addPass(bloomPass);
+
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+
+        // --- Ambient Particles ---
+        const ambientGeometry = new THREE.BufferGeometry();
+        const ambientVertices = [];
+        for (let i = 0; i < 2000; i++) {
+            ambientVertices.push((Math.random() - 0.5) * 100, (Math.random() - 0.5) * 100, (Math.random() - 0.5) * 100);
+        }
+        ambientGeometry.setAttribute('position', new THREE.Float32BufferAttribute(ambientVertices, 3));
+        const ambientMaterial = new THREE.PointsMaterial({ color: 0xffffff, size: 0.1, transparent: true, opacity: 0.5 });
+        const ambientParticles = new THREE.Points(ambientGeometry, ambientMaterial);
+        scene.add(ambientParticles);
+
+        // --- Shaders ---
+        const coverVertexShader = `
+            uniform float u_time;
+            uniform float u_explosion;
+            attribute vec3 targetPosition;
+            varying vec2 vUv;
+            void main() {
+                vUv = uv;
+                // Breathing effect
+                vec3 pos = position;
+                float breath = sin(u_time * 2.0 + pos.x) * 0.5;
+                pos.z += breath;
+                
+                // Explosion interpolation
+                vec3 finalPos = mix(pos, targetPosition, u_explosion);
+                vec4 mvPosition = modelViewMatrix * vec4(finalPos, 1.0);
+                gl_PointSize = (10.0 / -mvPosition.z);
+                gl_Position = projectionMatrix * mvPosition;
+            }
+        `;
+
+        const coverFragmentShader = `
+            uniform sampler2D u_texture;
+            varying vec2 vUv;
+            void main() {
+                vec4 texColor = texture2D(u_texture, vUv);
+                if(texColor.a < 0.1) discard;
+                gl_FragColor = texColor;
+            }
+        `;
+
+        const galleryVertexShader = `
+            varying vec2 vUv;
+            void main() {
+                vUv = uv;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `;
+
+        const galleryFragmentShader = `
+            uniform sampler2D u_texture;
+            uniform float u_selected;
+            varying vec2 vUv;
+            void main() {
+                vec4 texColor = texture2D(u_texture, vUv);
+                
+                // Feathered edge logic
+                float edgeX = smoothstep(0.0, 0.1, vUv.x) * smoothstep(1.0, 0.9, vUv.x);
+                float edgeY = smoothstep(0.0, 0.1, vUv.y) * smoothstep(1.0, 0.9, vUv.y);
+                float alpha = edgeX * edgeY;
+                
+                // Remove mask if selected
+                alpha = mix(alpha, 1.0, u_selected);
+                
+                gl_FragColor = vec4(texColor.rgb, texColor.a * alpha);
+                
+                // Outline logic for selected state
+                if (u_selected > 0.5) {
+                    if (vUv.x < 0.02 || vUv.x > 0.98 || vUv.y < 0.02 || vUv.y > 0.98) {
+                        gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0); // Particle stroke representation
+                    }
+                }
+            }
+        `;
+
+        // --- Cover Particle System ---
+        const textureLoader = new THREE.TextureLoader();
+        let coverPoints;
+        // Placeholder implementation for particle generation from image
+        const coverGeom = new THREE.BufferGeometry();
+        const positions = new Float32Array(config.particleCount * 3);
+        const randomTargets = new Float32Array(config.particleCount * 3);
+        const uvs = new Float32Array(config.particleCount * 2);
+
+        for(let i=0; i<config.particleCount; i++) {
+            positions[i*3] = (Math.random() - 0.5) * 10;
+            positions[i*3+1] = (Math.random() - 0.5) * 10;
+            positions[i*3+2] = 0;
+            
+            randomTargets[i*3] = (Math.random() - 0.5) * 50;
+            randomTargets[i*3+1] = (Math.random() - 0.5) * 50;
+            randomTargets[i*3+2] = (Math.random() - 0.5) * 50;
+        }
+
+        coverGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        coverGeom.setAttribute('targetPosition', new THREE.BufferAttribute(randomTargets, 3));
+        coverGeom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+
+        const coverMaterial = new THREE.ShaderMaterial({
+            uniforms: {
+                u_time: { value: 0.0 },
+                u_explosion: { value: 0.0 },
+                u_texture: { value: null } // Assign actual texture here after loading
+            },
+            vertexShader: coverVertexShader,
+            fragmentShader: coverFragmentShader,
+            transparent: true,
+            depthWrite: false
+        });
+
+        coverPoints = new THREE.Points(coverGeom, coverMaterial);
+        scene.add(coverPoints);
+
+        // --- Gallery Ring ---
+        const galleryGroup = new THREE.Group();
+        const imageGeometry = new THREE.PlaneGeometry(4, 6);
+        const galleryMeshes = [];
+
+        for (let i = 0; i < config.imageCount; i++) {
+            const angle = (i / config.imageCount) * Math.PI * 2;
+            const material = new THREE.ShaderMaterial({
+                uniforms: {
+                    u_texture: { value: null }, // Assign texture per image
+                    u_selected: { value: 0.0 }
+                },
+                vertexShader: galleryVertexShader,
+                fragmentShader: galleryFragmentShader,
+                transparent: true,
+                side: THREE.DoubleSide
+            });
+
+            const mesh = new THREE.Mesh(imageGeometry, material);
+            mesh.position.x = Math.cos(angle) * config.galleryRadius;
+            mesh.position.z = Math.sin(angle) * config.galleryRadius;
+            mesh.rotation.y = -angle + Math.PI / 2;
+            mesh.userData = { index: i, basePosition: mesh.position.clone(), baseRotation: mesh.rotation.clone() };
+            
+            galleryGroup.add(mesh);
+            galleryMeshes.push(mesh);
+        }
+        scene.add(galleryGroup);
+
+        // --- MediaPipe Hand Tracking Setup ---
+        const videoElement = document.getElementById('webcam-video');
+        const hands = new Hands({locateFile: (file) => {
+            return \`https://cdn.jsdelivr.net/npm/@mediapipe/hands/\${file}\`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        hands.onResults(onResults);
+
+        const cameraFeed = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 1280,
+            height: 720
+        });
+        
+        cameraFeed.start().then(() => {
+            document.getElementById('loading').style.display = 'none';
+        });
+
+        // --- Gesture Processing ---
+        function calculateDistance(p1, p2) {
+            return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2) + Math.pow(p1.z - p2.z, 2));
+        }
+
+        function onResults(results) {
+            state.leftPinchActive = false;
+            
+            if (results.multiHandLandmarks && results.multiHandedness) {
+                for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                    const landmarks = results.multiHandLandmarks[i];
+                    const handedness = results.multiHandedness[i].label; // 'Left' or 'Right'
+
+                    const thumbTip = landmarks[4];
+                    const indexTip = landmarks[8];
+                    const distance = calculateDistance(thumbTip, indexTip);
+
+                    if (handedness === 'Left') {
+                        // Left Hand: Explosion and Bloom
+                        state.leftPinchDistance = distance;
+                        if (distance < config.pinchThreshold) {
+                            state.leftPinchActive = true;
+                            state.targetExplosion = 1.0;
+                            state.targetBloom = 2.5;
+                        } else {
+                            state.targetExplosion = 0.0;
+                            state.targetBloom = 0.5;
+                        }
+                    } else if (handedness === 'Right') {
+                        // Right Hand: Rotation and Selection
+                        const palmCenter = landmarks[9]; 
+                        state.rightHandX = palmCenter.x; // Normalize 0 to 1
+                        state.targetRotationSpeed = (state.rightHandX - 0.5) * 0.05;
+
+                        if (distance < config.pinchThreshold && !state.rightPinchActive) {
+                            state.rightPinchActive = true;
+                            handleRightPinchSelect(palmCenter.x, palmCenter.y);
+                        } else if (distance > config.pinchThreshold + 0.02) {
+                            state.rightPinchActive = false;
+                        }
+                    }
+                }
+            } else {
+                // Decay rotation if no hands are visible
+                state.targetRotationSpeed = 0.002; 
+            }
+        }
+
+        function handleRightPinchSelect(normX, normY) {
+            // Convert normalized coordinates to Normalized Device Coordinates (NDC)
+            mouse.x = -(normX * 2 - 1); // Mirror due to camera scaling
+            mouse.y = -(normY * 2 - 1);
+            
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(galleryGroup.children);
+            
+            if (intersects.length > 0) {
+                const object = intersects[0].object;
+                if (state.selectedMesh !== object) {
+                    if (state.selectedMesh) {
+                        state.selectedMesh.material.uniforms.u_selected.value = 0.0;
+                    }
+                    state.selectedMesh = object;
+                    object.material.uniforms.u_selected.value = 1.0;
+                    clickSound.play().catch(e => {}); // Handle browser autoplay policies
+                }
+            } else if (state.selectedMesh) {
+                state.selectedMesh.material.uniforms.u_selected.value = 0.0;
+                state.selectedMesh = null;
+            }
+        }
+
+        // --- Animation Loop ---
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const time = clock.getElapsedTime();
+
+            // Interpolation (Lerp) functions
+            state.explosionFactor += (state.targetExplosion - state.explosionFactor) * 0.1;
+            state.bloomStrength += (state.targetBloom - state.bloomStrength) * 0.1;
+            state.currentRotationSpeed += (state.targetRotationSpeed - state.currentRotationSpeed) * 0.1;
+
+            // Apply state to shaders and effects
+            bloomPass.strength = state.bloomStrength;
+            
+            if (coverMaterial) {
+                coverMaterial.uniforms.u_time.value = time;
+                coverMaterial.uniforms.u_explosion.value = state.explosionFactor;
+            }
+
+            // Rotate gallery
+            galleryGroup.rotation.y += state.currentRotationSpeed;
+
+            // Animate ambient particles
+            ambientParticles.rotation.y = time * 0.02;
+            ambientParticles.rotation.x = time * 0.01;
+
+            // Animate selected mesh zoom
+            galleryMeshes.forEach(mesh => {
+                if (mesh === state.selectedMesh) {
+                    mesh.position.lerp(new THREE.Vector3(0, 0, 10), 0.1);
+                    mesh.rotation.y = THREE.MathUtils.lerp(mesh.rotation.y, 0, 0.1);
+                } else {
+                    // Return to base position
+                    mesh.position.lerp(mesh.userData.basePosition, 0.1);
+                    mesh.rotation.y = THREE.MathUtils.lerp(mesh.rotation.y, mesh.userData.baseRotation.y, 0.1);
+                }
+            });
+
+            composer.render();
+        }
+
+        // Handle window resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>
